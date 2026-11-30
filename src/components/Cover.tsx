@@ -1,11 +1,16 @@
 import React, { useState } from 'react';
-import { motion } from 'framer-motion';
+import { motion, AnimatePresence } from 'framer-motion';
 import { content, getCopy } from '../content';
 import { Flower } from './Flower';
+import { GlyphPortrait } from './GlyphPortrait';
 
-export const Cover: React.FC = () => {
-  const [hasHeroImg, setHasHeroImg] = useState(true);
-  const [hasCutoutImg, setHasCutoutImg] = useState(true);
+interface CoverProps {
+  /** True once the page loader has cleared, so the portrait blooms in on cue. */
+  ready?: boolean;
+}
+
+export const Cover: React.FC<CoverProps> = ({ ready = true }) => {
+  const [touched, setTouched] = useState(false);
 
   return (
     <section className="relative min-h-[100dvh] w-full flex flex-col justify-between items-center px-4 py-4 sm:px-8 sm:py-6 md:px-12 md:py-8 bg-midnight text-cream overflow-hidden border-b border-peach/30">
@@ -39,33 +44,9 @@ export const Cover: React.FC = () => {
       </header>
 
       {/* CENTERPIECE: MAGAZINE COVER HEAD & GIANT TEXT SANDWICH (Mobile-First Proportions) */}
-      <div className="relative w-full max-w-sm sm:max-w-md md:max-w-2xl flex-1 min-h-[420px] sm:min-h-[500px] flex items-center justify-center my-2">
-        {/* LAYER 1: HERO BACKGROUND PHOTO (Underneath CHAYA text) */}
-        <div className="absolute inset-0 flex items-center justify-center">
-          <div className="relative w-[260px] sm:w-[320px] md:w-[400px] h-[370px] sm:h-[450px] md:h-[510px] overflow-hidden rounded-t-[130px] sm:rounded-t-[160px] border-2 border-peach/50 bg-midnight shadow-[0_12px_35px_rgba(244,168,150,0.25)]">
-            {hasHeroImg ? (
-              <img
-                src="/assets/photos/hero.jpg"
-                alt="Chaya Kotyan Portrait"
-                fetchPriority="high"
-                className="w-full h-full object-cover object-top filter brightness-95 contrast-105"
-                onError={() => setHasHeroImg(false)}
-              />
-            ) : (
-              <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-t from-midnight via-saree/30 to-peach/20 p-4 text-center">
-                <span className="font-bodoni text-3xl text-peach">CK</span>
-                <span className="font-bodoni text-base text-cream mt-2">
-                  {getCopy('cover.fullName', 'CHAYA KOTYAN')}
-                </span>
-              </div>
-            )}
-            {/* Peach-to-midnight soft gradient vignette at base */}
-            <div className="absolute inset-0 bg-gradient-to-t from-midnight/80 via-transparent to-transparent pointer-events-none" />
-          </div>
-        </div>
-
+      <div className="relative w-full max-w-md md:max-w-2xl flex-1 min-h-[460px] sm:min-h-[520px] flex items-center justify-center my-2">
         {/* LAYER 2: GIANT "CHAYA" IN BODONI MODA BEHIND HER HEAD */}
-        <div className="relative z-10 w-full text-center pointer-events-none select-none -translate-y-10 sm:-translate-y-16">
+        <div className="absolute top-[3%] inset-x-0 z-10 w-full text-center pointer-events-none select-none">
           <motion.h2
             className="font-bodoni font-black text-[18vw] sm:text-[18vw] md:text-[12rem] leading-none tracking-normal text-peach/90 drop-shadow-[0_8px_20px_rgba(11,20,38,0.85)]"
             initial={{ opacity: 0, y: 15 }}
@@ -76,26 +57,38 @@ export const Cover: React.FC = () => {
           </motion.h2>
         </div>
 
-        {/* LAYER 3: HERO CUTOUT PHOTO (Above CHAYA text so head overlaps the letters) */}
-        <div className="absolute inset-0 z-20 flex items-center justify-center pointer-events-none">
-          <div className="relative w-[260px] sm:w-[320px] md:w-[400px] h-[370px] sm:h-[450px] md:h-[510px]">
-            {hasCutoutImg ? (
-              <img
-                src="/assets/photos/hero-cutout.png"
-                alt=""
-                aria-hidden="true"
-                className="w-full h-full object-cover object-top"
-                onError={() => setHasCutoutImg(false)}
-              />
-            ) : null}
-          </div>
+        {/* LAYER 3: LIVING GLYPH PORTRAIT — her photo rebuilt from the letters of her name.
+            Touch to part the letters and reveal the real photograph; tap for a ripple; tilt the phone for depth. */}
+        <div className="absolute inset-0 z-20">
+          <GlyphPortrait ready={ready} onInteract={() => setTouched(true)} />
         </div>
 
+        {/* Gentle hint, gone after the first touch */}
+        <AnimatePresence>
+          {ready && !touched && (
+            <motion.div
+              className="absolute bottom-1.5 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 pointer-events-none"
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 6 }}
+              transition={{ duration: 0.8, delay: 3.4 }}
+            >
+              <span className="relative flex h-2.5 w-2.5">
+                <span className="absolute inline-flex h-full w-full rounded-full bg-peach opacity-70 animate-ping" />
+                <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-peach" />
+              </span>
+              <span className="text-[8.5px] sm:text-[10px] font-sans tracking-[0.25em] uppercase text-peach/90 whitespace-nowrap">
+                touch · tap · tilt
+              </span>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         {/* EDITORIAL COVER LINES (Mobile-First Layout) */}
-        <div className="absolute inset-0 z-30 flex flex-col justify-between p-1 sm:p-2 pointer-events-none">
-          {/* Top Left cover line */}
+        <div className="absolute inset-x-0 bottom-0 z-30 flex items-end justify-between gap-4 px-1 sm:px-2 pt-20 pb-7 sm:pb-8 bg-gradient-to-t from-midnight/90 via-midnight/50 to-transparent pointer-events-none">
+          {/* Bottom Left cover line (moved down so the CHAYA wordmark owns the top) */}
           <motion.div
-            className="max-w-[145px] sm:max-w-[200px] text-left pt-2 sm:pt-6"
+            className="max-w-[150px] sm:max-w-[200px] text-left"
             initial={{ opacity: 0, x: -12 }}
             animate={{ opacity: 1, x: 0 }}
             transition={{ duration: 0.8, delay: 0.4 }}
@@ -110,7 +103,7 @@ export const Cover: React.FC = () => {
 
           {/* Bottom Right cover line */}
           <motion.div
-            className="max-w-[145px] sm:max-w-[200px] self-end text-right pb-4 sm:pb-8"
+            className="max-w-[150px] sm:max-w-[200px] text-right"
             initial={{ opacity: 0, x: 12 }}
             animate={{ opacity: 1, x: 0 }}
             transition={{ duration: 0.8, delay: 0.6 }}
