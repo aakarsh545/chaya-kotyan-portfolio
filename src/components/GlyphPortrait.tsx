@@ -3,42 +3,43 @@ import React, { useEffect, useRef, useState } from 'react';
 /**
  * GlyphPortrait
  * -------------
- * A living portrait rebuilt from thousands of letters. Every glyph is a letter of
- * her name (C·H·A·Y·A·K·O·T·Y·A·N), coloured by the photograph beneath it.
+ * A portrait rebuilt from thousands of letters of her name, each one coloured
+ * from the photograph beneath it.
  *
- *  - Intro: the letters bloom out of her face and settle into place.
- *  - Touch / drag: letters part around the finger and the real photograph
- *    shows through the gap ("the code becomes her").
- *  - Tap: a ripple ring travels out through the portrait (with a tiny haptic tick).
- *  - Tilt the phone: the face floats forward of the background (gyro parallax).
- *  - Decode shimmer: every few seconds a band of letters scrambles and resolves.
- *  - Scroll away: the portrait drifts apart like petals in the wind.
+ * Two modes:
+ *  - Hero (no scrollRef): one photo. The letters bloom out of her face and settle.
+ *  - Sequence (scrollRef): several photos. As you scroll, the same letters
+ *    reform into the next photo, blending from one to the next.
  *
- * Rendered with WebGL2 instancing (one draw call for every glyph) and a tiny
- * spring simulation on typed arrays, so it stays at 60fps on phones. It pauses
- * when the cover is off-screen, and falls back to the still cut-out without WebGL.
+ * Touch / drag parts the letters around the finger and the real photograph shows
+ * through. Tap sends a ripple. Rendering is WebGL2 instancing with a small spring
+ * simulation on typed arrays. It pauses off-screen and falls back to a still image
+ * without WebGL.
  */
 
-const PHOTO = '/assets/photos/hero-portrait.webp';
+const HERO_PHOTO = '/assets/photos/hero-portrait.webp';
+// The page loader covers the first ~3.2s (see Loader.tsx), so the hero starts after it.
+const LOADER_MS = 3200;
 const NAME = 'CHAYAKOTYAN';
 const ATLAS_CHARS = 'CHAYKOTN·:+*01<>/{}=#%&';
 const ATLAS_COLS = 6;
 const ATLAS_ROWS = 4;
 const ATLAS_CELL = 64;
-const FACE = { x: 0.5, y: 0.3 }; // face centre inside the photo (0..1)
+const FACE = { x: 0.5, y: 0.3 }; // face centre inside the hero photo (0..1)
+const MAX_PARTICLES = 7000;
 
-interface Props {
-  /** Starts the bloom-in once the page loader has cleared. */
-  ready: boolean;
-  /** Fires once on the first touch so the hint can fade away. */
-  onInteract?: () => void;
+export interface GlyphPortraitProps {
+  /** Photos to build, in order. One photo is the static hero; several are a scroll sequence. */
+  images?: string[];
+  /** Scroll-driven mode: the element whose scroll position picks the photo. */
+  scrollRef?: React.RefObject<HTMLElement>;
 }
 
 // ---------------------------------------------------------------- shaders
 const GLYPH_VS = `#version 300 es
 layout(location=0) in vec2 a_corner;
 layout(location=1) in vec4 a_dyn;    // x, y, energy, visibility
-layout(location=2) in vec4 a_color;  // rgb, base alpha
+layout(location=2) in vec4 a_color;  // rgb, alpha
 layout(location=3) in vec4 a_meta;   // glyph, size, seed, depth
 uniform vec2 u_res;
 uniform float u_cell;
@@ -76,7 +77,7 @@ void main() {
     boost = band * 0.7;
   }
 
-  // background letters light up around the finger like a torch
+  // letters light up around the finger like a torch
   float pd = distance(a_dyn.xy, u_pointer.xy);
   float torch = u_pointer.z * (1.0 - smoothstep(30.0, 150.0, pd));
 
@@ -189,19 +190,56 @@ const smooth = (a: number, b: number, x: number) => {
   const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
   return t * t * (3 - 2 * t);
 };
+const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+
+// Small seeded random, so the same layout comes out on every rebuild.
+function rng(seed: number) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Grade one sampled pixel: richer saturation, lifted shadows, a soft S-curve.
+function gradeRGB(rr: number, gg: number, bb: number): [number, number, number, number] {
+  const lum = 0.2126 * rr + 0.7152 * gg + 0.0722 * bb;
+  const L = smooth(0.12, 0.72, lum);
+  const sat = (c: number) => Math.min(1, Math.max(0, lum + (c - lum) * 1.4));
+  const gain = (0.42 + 0.95 * L) / Math.max(0.12, lum);
+  const shadow = (1 - L) * 0.1; // faint rose lift so dark hair still reads
+  return [
+    Math.min(1, sat(rr) * gain * lum + shadow),
+    Math.min(1, sat(gg) * gain * lum + shadow * 0.55),
+    Math.min(1, sat(bb) * gain * lum + shadow * 0.9),
+    L,
+  ];
+}
+
+function sampleCells(img: HTMLImageElement, cols: number, rows: number, cell: number, rect: { x: number; y: number; w: number; h: number }) {
+  const sc = document.createElement('canvas');
+  sc.width = cols;
+  sc.height = rows;
+  const sctx = sc.getContext('2d', { willReadFrequently: true })!;
+  sctx.imageSmoothingQuality = 'high';
+  sctx.drawImage(img, rect.x / cell, rect.y / cell, rect.w / cell, rect.h / cell);
+  return sctx.getImageData(0, 0, cols, rows).data;
+}
 
 // ---------------------------------------------------------------- component
-export const GlyphPortrait: React.FC<Props> = ({ ready, onInteract }) => {
+export const GlyphPortrait: React.FC<GlyphPortraitProps> = ({ images = [HERO_PHOTO], scrollRef }) => {
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const readyRef = useRef(ready);
-  const interactRef = useRef(onInteract);
   const [fallback, setFallback] = useState(false);
-
-  readyRef.current = ready;
-  interactRef.current = onInteract;
+  const imagesKey = images.join('|');
+  const scrollDriven = !!scrollRef;
 
   useEffect(() => {
+    const list = imagesKey.split('|');
+    const K = list.length;
     const wrap = wrapRef.current!;
     const canvas = canvasRef.current!;
     const gl = canvas.getContext('webgl2', {
@@ -246,7 +284,8 @@ export const GlyphPortrait: React.FC<Props> = ({ ready, onInteract }) => {
 
     const vao = gl.createVertexArray()!;
     const dynBuf = gl.createBuffer()!;
-    const staticBuf = gl.createBuffer()!;
+    const colBuf = gl.createBuffer()!;
+    const metaBuf = gl.createBuffer()!;
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, quad);
     gl.enableVertexAttribArray(0);
@@ -255,12 +294,13 @@ export const GlyphPortrait: React.FC<Props> = ({ ready, onInteract }) => {
     gl.enableVertexAttribArray(1);
     gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 16, 0);
     gl.vertexAttribDivisor(1, 1);
-    gl.bindBuffer(gl.ARRAY_BUFFER, staticBuf);
+    gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
     gl.enableVertexAttribArray(2);
-    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 32, 0);
+    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 16, 0);
     gl.vertexAttribDivisor(2, 1);
+    gl.bindBuffer(gl.ARRAY_BUFFER, metaBuf);
     gl.enableVertexAttribArray(3);
-    gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 32, 16);
+    gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 16, 0);
     gl.vertexAttribDivisor(3, 1);
     gl.bindVertexArray(null);
 
@@ -288,21 +328,27 @@ export const GlyphPortrait: React.FC<Props> = ({ ready, onInteract }) => {
       return t;
     };
     let atlasTex: WebGLTexture | null = null;
-    let photoTex: WebGLTexture | null = null;
+    const photoTexs: WebGLTexture[] = [];
+    const photoRects: { x: number; y: number; w: number; h: number }[] = [];
 
     // ---------- simulation state
     let W = 0, H = 0, dpr = 1, cell = 7, N = 0;
+    let xs: Float32Array[] = [], ys: Float32Array[] = [], cols4: Float32Array[] = [];
     let hx = new Float32Array(0), hy = hx, x = hx, y = hx, vx = hx, vy = hx;
-    let delay = hx, energy = hx, seedArr = hx, isSubject = new Uint8Array(0);
+    let delay = hx, energy = hx;
+    let colArr = new Float32Array(0);
     let dyn = new Float32Array(0);
-    let rect = { x: 0, y: 0, w: 0, h: 0 };
-    let photo: HTMLImageElement | null = null;
     let introStart = -1;
     let introDone = reduceMotion;
     let builtW = 0, builtH = 0;
+    let loaded: HTMLImageElement[] = [];
+    // filled by build(): static per-particle data and bloom-in start points
+    let metaArr = new Float32Array(0);
+    let startArr = new Float32Array(0);
+    const armed = { v: false };
 
     const build = () => {
-      if (!photo) return;
+      if (!loaded.length) return;
       const r = wrap.getBoundingClientRect();
       W = Math.max(1, r.width);
       H = Math.max(1, r.height);
@@ -312,131 +358,185 @@ export const GlyphPortrait: React.FC<Props> = ({ ready, onInteract }) => {
       canvas.width = Math.round(W * dpr);
       canvas.height = Math.round(H * dpr);
 
-      // Fit the photo big: face near the top, shoulders/arms allowed to bleed off the edges.
-      const iw = photo.naturalWidth, ih = photo.naturalHeight;
-      const s = Math.min((W * 1.1) / iw, (H * 1.2) / ih);
-      const top = ih * s > H ? H * 0.01 : H - ih * s;
-      rect = { w: iw * s, h: ih * s, x: (W - iw * s) / 2, y: top };
-
-      cell = Math.min(7, Math.max(4.2, W / 82));
+      const hero = !scrollDriven;
+      cell = hero ? Math.min(7, Math.max(3, W / 124)) : Math.min(7, Math.max(5, W / 66));
       const cols = Math.ceil(W / cell);
       const rows = Math.ceil(H / cell);
+      const cellCount = cols * rows;
+      const nameIdx = [...NAME].map((ch) => ATLAS_CHARS.indexOf(ch));
+      const dotIdx = [ATLAS_CHARS.indexOf('·'), ATLAS_CHARS.indexOf(':'), ATLAS_CHARS.indexOf('+')];
 
-      // Average the photo into one sample per cell.
-      const sc = document.createElement('canvas');
-      sc.width = cols;
-      sc.height = rows;
-      const sctx = sc.getContext('2d', { willReadFrequently: true })!;
-      sctx.imageSmoothingQuality = 'high';
-      sctx.drawImage(photo, rect.x / cell, rect.y / cell, rect.w / cell, rect.h / cell);
-      const px = sctx.getImageData(0, 0, cols, rows).data;
+      // Where each photo sits on the canvas
+      const rects = loaded.map((img) => {
+        const iw = img.naturalWidth, ih = img.naturalHeight;
+        if (hero) {
+          const s = Math.min((W * 1.1) / iw, (H * 1.2) / ih);
+          const top = ih * s > H ? H * 0.01 : H - ih * s;
+          return { w: iw * s, h: ih * s, x: (W - iw * s) / 2, y: top };
+        }
+        const s = Math.min((W * 0.98) / iw, (H * 0.92) / ih);
+        return { w: iw * s, h: ih * s, x: (W - iw * s) / 2, y: (H - ih * s) / 2 };
+      });
 
-      const fx = rect.x + rect.w * FACE.x;
-      const fy = rect.y + rect.h * FACE.y;
-      const maxD = Math.hypot(W, H) * 0.6;
+      if (hero) {
+        // One photo. Every cell is a particle, home at its own cell.
+        N = cellCount;
+        const px = sampleCells(loaded[0], cols, rows, cell, rects[0]);
+        const fx = rects[0].x + rects[0].w * FACE.x;
+        const fy = rects[0].y + rects[0].h * FACE.y;
+        const maxD = Math.hypot(W, H) * 0.6;
+        const homeX = new Float32Array(N), homeY = new Float32Array(N);
+        const col = new Float32Array(N * 4);
+        const meta = new Float32Array(N * 4);
+        delay = new Float32Array(N);
+        energy = new Float32Array(N);
+        const starts = new Float32Array(N * 2);
+        const seeds = new Float32Array(N);
+        let letter = 0;
+        for (let row = 0, i = 0; row < rows; row++) {
+          for (let c = 0; c < cols; c++, i++) {
+            const o = i * 4;
+            const a = px[o + 3] / 255;
+            const cx = c * cell + cell / 2;
+            const cy = row * cell + cell / 2;
+            const seed = Math.random();
+            const fadeBottom = smooth(H, H * 0.8, cy);
+            const subject = a > 0.4 && fadeBottom > 0.02;
+            const dFace = Math.hypot(cx - fx, cy - fy) / maxD;
+            homeX[i] = cx; homeY[i] = cy; seeds[i] = seed;
+            const m = i * 4;
+            if (subject) {
+              const [rr, gg, bb, L] = gradeRGB(px[o] / 255, px[o + 1] / 255, px[o + 2] / 255);
+              col[m] = rr; col[m + 1] = gg; col[m + 2] = bb;
+              col[m + 3] = Math.min(1, a) * (0.85 + 0.15 * L) * fadeBottom;
+              meta[m] = nameIdx[letter++ % nameIdx.length];
+              meta[m + 1] = 0.85 + 0.35 * L;
+              meta[m + 3] = 0.35 + 0.65 * Math.max(0, 1 - dFace * 1.6);
+            } else {
+              col[m] = 0.96; col[m + 1] = 0.66; col[m + 2] = 0.59;
+              col[m + 3] = 0.12 + seed * 0.06;
+              meta[m] = dotIdx[Math.floor(seed * 3)];
+              meta[m + 1] = 0.85;
+              meta[m + 3] = -0.55;
+            }
+            meta[m + 2] = seed;
+            delay[i] = 0.1 + dFace * 2.0 + seed * 0.45 + (subject ? 0 : 0.5);
+            const k = 0.12 + seed * 0.1;
+            starts[i * 2] = fx + (cx - fx) * k + (Math.random() - 0.5) * 26;
+            starts[i * 2 + 1] = fy + (cy - fy) * k + (Math.random() - 0.5) * 26;
+          }
+        }
+        xs = [homeX]; ys = [homeY]; cols4 = [col];
+        metaArr = meta;
+        startArr = starts;
+      } else {
+        // Several photos. Each photo's subject cells become the targets; particle i goes to target i.
+        // Particles past a photo's last target hang as dust.
+        const subjects: Int32Array[] = [];
+        const samples: Uint8ClampedArray[] = [];
+        let maxSubject = 0;
+        loaded.forEach((img, k) => {
+          const px = sampleCells(img, cols, rows, cell, rects[k]);
+          samples.push(px as unknown as Uint8ClampedArray);
+          const list: number[] = [];
+          for (let i = 0; i < cellCount; i++) if (px[i * 4 + 3] > 102) list.push(i);
+          // A photo with no detectable subject falls back to its whole frame, so every particle still has a target.
+          subjects.push(Int32Array.from(list.length ? list : Array.from({ length: cellCount }, (_, n) => n)));
+          maxSubject = Math.max(maxSubject, list.length);
+        });
+        N = Math.min(MAX_PARTICLES, maxSubject);
+        const meta = new Float32Array(N * 4);
+        delay = new Float32Array(N);
+        energy = new Float32Array(N);
+        const starts = new Float32Array(N * 2);
+        const rand = rng(7919 + N);
+        for (let i = 0; i < N; i++) {
+          const seed = rand();
+          meta[i * 4] = nameIdx[i % nameIdx.length];
+          meta[i * 4 + 1] = 1.0;
+          meta[i * 4 + 2] = seed;
+          meta[i * 4 + 3] = 0;
+          delay[i] = 0.1 + seed * 1.3;
+          starts[i * 2] = W / 2 + (rand() - 0.5) * W * 0.3;
+          starts[i * 2 + 1] = H / 2 + (rand() - 0.5) * H * 0.3;
+        }
+        // The same N particles for every photo. Particle i takes the target at the same relative
+        // position in each photo's subject list, so neighbours stay neighbours as the crowd reforms.
+        // If a photo has fewer subject cells than N, particles share cells with a small jitter.
+        xs = []; ys = []; cols4 = [];
+        loaded.forEach((img, k) => {
+          const px = samples[k];
+          const list = subjects[k];
+          const count = list.length;
+          const tx = new Float32Array(N), ty = new Float32Array(N);
+          const tc = new Float32Array(N * 4);
+          const jitterRand = rng(104729 * (k + 1) + N);
+          for (let i = 0; i < N; i++) {
+            const idx = list[Math.min(count - 1, Math.floor((i * count) / N))];
+            const c = idx % cols;
+            const row = (idx - c) / cols;
+            const spread = N > count ? (jitterRand() - 0.5) * cell * 0.8 : 0;
+            const spreadY = N > count ? (jitterRand() - 0.5) * cell * 0.8 : 0;
+            tx[i] = c * cell + cell / 2 + spread;
+            ty[i] = row * cell + cell / 2 + spreadY;
+            const o = idx * 4;
+            const [rr, gg, bb, L] = gradeRGB(px[o] / 255, px[o + 1] / 255, px[o + 2] / 255);
+            tc[i * 4] = rr; tc[i * 4 + 1] = gg; tc[i * 4 + 2] = bb;
+            tc[i * 4 + 3] = 0.95 * (0.85 + 0.15 * L);
+          }
+          xs.push(tx); ys.push(ty); cols4.push(tc);
+        });
+        metaArr = meta;
+        startArr = starts;
+      }
 
-      N = cols * rows;
+      // (Re)allocate per-particle state
       hx = new Float32Array(N); hy = new Float32Array(N);
       x = new Float32Array(N); y = new Float32Array(N);
       vx = new Float32Array(N); vy = new Float32Array(N);
-      delay = new Float32Array(N); energy = new Float32Array(N);
-      seedArr = new Float32Array(N); isSubject = new Uint8Array(N);
+      colArr = new Float32Array(N * 4);
       dyn = new Float32Array(N * 4);
-      const stat = new Float32Array(N * 8);
-
-      const nameIdx = [...NAME].map((ch) => ATLAS_CHARS.indexOf(ch));
-      const bgIdx = [ATLAS_CHARS.indexOf('·'), ATLAS_CHARS.indexOf(':'), ATLAS_CHARS.indexOf('+')];
-      let letter = 0;
-
-      for (let row = 0, i = 0; row < rows; row++) {
-        for (let col = 0; col < cols; col++, i++) {
-          const o = i * 4;
-          const a = px[o + 3] / 255;
-          let rr = px[o] / 255, gg = px[o + 1] / 255, bb = px[o + 2] / 255;
-          const cx = col * cell + cell / 2;
-          const cy = row * cell + cell / 2;
-          const seed = Math.random();
-          hx[i] = cx; hy[i] = cy; seedArr[i] = seed;
-
-          const fadeBottom = smooth(H, H * 0.8, cy);
-          const subject = a > 0.4 && fadeBottom > 0.02;
-          isSubject[i] = subject ? 1 : 0;
-          const s8 = i * 8;
-          const dFace = Math.hypot(cx - fx, cy - fy) / maxD;
-
-          if (subject) {
-            // gentle grade: richer saturation, lifted mids
-            // grade: richer saturation, lifted shadows tinted rose so dark hair still reads
-            const lum = 0.2126 * rr + 0.7152 * gg + 0.0722 * bb;
-            // S-curve on luminance so eyes, brows and lips stay crisp
-            const L = smooth(0.12, 0.72, lum);
-            const sat = (c: number) => Math.min(1, Math.max(0, lum + (c - lum) * 1.4));
-            const gain = (0.42 + 0.95 * L) / Math.max(0.12, lum);
-            const shadow = (1 - L) * 0.1; // faint rose lift so dark hair still reads
-            rr = Math.min(1, sat(rr) * gain * lum + shadow * 1.0);
-            gg = Math.min(1, sat(gg) * gain * lum + shadow * 0.55);
-            bb = Math.min(1, sat(bb) * gain * lum + shadow * 0.9);
-            stat[s8] = rr; stat[s8 + 1] = gg; stat[s8 + 2] = bb;
-            stat[s8 + 3] = Math.min(1, a) * (0.55 + 0.45 * L) * fadeBottom;
-            stat[s8 + 4] = nameIdx[letter++ % nameIdx.length];
-            stat[s8 + 5] = 0.85 + 0.35 * L;
-            stat[s8 + 7] = 0.35 + 0.65 * Math.max(0, 1 - dFace * 1.6);
-          } else {
-            // faint backdrop of dots tinted peach → midnight
-            stat[s8] = 0.96; stat[s8 + 1] = 0.66; stat[s8 + 2] = 0.59;
-            stat[s8 + 3] = 0.05 + seed * 0.05;
-            stat[s8 + 4] = bgIdx[Math.floor(seed * 3)];
-            stat[s8 + 5] = 0.85;
-            stat[s8 + 7] = -0.55;
-          }
-          stat[s8 + 6] = seed;
-
-          // intro: bloom outward from the face, centre first
-          delay[i] = 0.1 + dFace * 2.0 + seed * 0.45 + (subject ? 0 : 0.5);
-          if (introDone) {
-            x[i] = cx; y[i] = cy;
-          } else {
-            const k = 0.12 + seed * 0.1;
-            x[i] = fx + (cx - fx) * k + (Math.random() - 0.5) * 26;
-            y[i] = fy + (cy - fy) * k + (Math.random() - 0.5) * 26;
-            const ang = Math.atan2(cy - fy, cx - fx) + Math.PI / 2;
-            vx[i] = Math.cos(ang) * 2.2;
-            vy[i] = Math.sin(ang) * 2.2;
-          }
-        }
-      }
-
-      gl.bindBuffer(gl.ARRAY_BUFFER, staticBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, stat, gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, metaBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, metaArr, gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, N * 16, gl.DYNAMIC_DRAW);
       gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
       gl.bufferData(gl.ARRAY_BUFFER, dyn.byteLength, gl.DYNAMIC_DRAW);
+
+      // Starting positions for the bloom-in
+      for (let i = 0; i < N; i++) {
+        if (introDone) {
+          x[i] = xs[0][i]; y[i] = ys[0][i];
+        } else {
+          x[i] = startArr[i * 2]; y[i] = startArr[i * 2 + 1];
+          const ang = Math.atan2(y[i] - H / 2, x[i] - W / 2) + Math.PI / 2;
+          vx[i] = Math.cos(ang) * 2.2;
+          vy[i] = Math.sin(ang) * 2.2;
+        }
+      }
+      photoRects.length = 0;
+      rects.forEach((rc) => photoRects.push(rc));
     };
 
     // ---------- input
     const pointer = { x: -9999, y: -9999, down: false, active: 0, lens: 0, inside: false };
     const waves: { x: number; y: number; t: number }[] = [];
     const tilt = { x: 0, y: 0, tx: 0, ty: 0, gyro: false, baseBeta: null as number | null };
-    let downAt = 0, downX = 0, downY = 0, interacted = false;
+    let downAt = 0, downX = 0, downY = 0;
 
     const local = (e: PointerEvent) => {
       const r = canvas.getBoundingClientRect();
       return { x: e.clientX - r.left, y: e.clientY - r.top };
     };
-    const firstTouch = () => {
-      if (interacted) return;
-      interacted = true;
-      interactRef.current?.();
-      // iOS needs a user gesture before it will share orientation.
-      const DOE = (window as any).DeviceOrientationEvent;
-      if (DOE && typeof DOE.requestPermission === 'function') {
-        DOE.requestPermission().then((s: string) => s === 'granted' && listenGyro()).catch(() => {});
-      }
-    };
     const onDown = (e: PointerEvent) => {
       const p = local(e);
       pointer.x = p.x; pointer.y = p.y; pointer.down = true; pointer.inside = true;
       downAt = performance.now(); downX = p.x; downY = p.y;
-      firstTouch();
+      // iOS needs a user gesture before it will share orientation.
+      const DOE = (window as any).DeviceOrientationEvent;
+      if (DOE && typeof DOE.requestPermission === 'function' && !gyroOn) {
+        DOE.requestPermission().then((s: string) => s === 'granted' && listenGyro()).catch(() => {});
+      }
     };
     const onMove = (e: PointerEvent) => {
       const p = local(e);
@@ -467,7 +567,6 @@ export const GlyphPortrait: React.FC<Props> = ({ ready, onInteract }) => {
       if (e.gamma == null || e.beta == null) return;
       tilt.gyro = true;
       if (tilt.baseBeta == null) tilt.baseBeta = e.beta;
-      // let the resting angle slowly follow how she's holding the phone
       tilt.baseBeta += (e.beta - tilt.baseBeta) * 0.01;
       tilt.tx = Math.max(-1, Math.min(1, e.gamma / 22));
       tilt.ty = Math.max(-1, Math.min(1, (e.beta - tilt.baseBeta) / 22));
@@ -487,10 +586,11 @@ export const GlyphPortrait: React.FC<Props> = ({ ready, onInteract }) => {
     canvas.addEventListener('pointercancel', onCancel);
     canvas.addEventListener('pointerleave', onLeave);
 
-    // ---------- visibility / scroll
+    // ---------- visibility
     let visible = true;
     const io = new IntersectionObserver(([en]) => {
       visible = en.isIntersecting;
+      if (visible && scrollDriven) armed.v = true;
       if (visible && !raf) raf = requestAnimationFrame(frame);
     });
     io.observe(wrap);
@@ -499,22 +599,32 @@ export const GlyphPortrait: React.FC<Props> = ({ ready, onInteract }) => {
     };
     document.addEventListener('visibilitychange', onVis);
 
+    // Hero only: letters drift away as the section scrolls off
     const section = wrap.closest('section') || wrap;
     let scatter = 0;
     const readScroll = () => {
-      if (reduceMotion) return;
+      if (reduceMotion || scrollDriven) return;
       const r = section.getBoundingClientRect();
       scatter = Math.min(1, Math.max(0, -r.top / (r.height * 0.85)));
     };
 
     const ro = new ResizeObserver(() => {
       const r = wrap.getBoundingClientRect();
-      // Ignore the mobile URL-bar height wobble; rebuild only on real layout changes.
       if (Math.abs(r.width - builtW) > 2 || Math.abs(r.height - builtH) > 80) {
         if (introStart >= 0) introDone = true;
         build();
       }
     });
+
+    // Progress through the sequence: 0 at the top of the scroll range, 1 at the bottom
+    const readProgress = () => {
+      if (!scrollRef) return 0;
+      const el = scrollRef.current;
+      if (!el) return 0;
+      const r = el.getBoundingClientRect();
+      const total = Math.max(1, el.offsetHeight - window.innerHeight);
+      return clamp01(-r.top / total);
+    };
 
     // ---------- frame loop
     let last = performance.now();
@@ -532,13 +642,37 @@ export const GlyphPortrait: React.FC<Props> = ({ ready, onInteract }) => {
       const f = dt * 60; // frame-rate normalisation
       const t = now / 1000;
 
-      let it = 0;
-      if (readyRef.current && introStart < 0) introStart = t;
-      if (introStart >= 0) it = t - introStart;
+      if (armed.v && introStart < 0) introStart = t;
+      const it = introStart >= 0 ? t - introStart : 0;
       if (!introDone && it > 4.2) introDone = true;
       const started = introStart >= 0 || reduceMotion;
 
       readScroll();
+
+      // which photo, and how far between the two neighbours
+      const progress = readProgress();
+      const idx = (K - 1) * progress;
+      const a = Math.min(K - 1, Math.floor(idx));
+      const b = Math.min(K - 1, a + 1);
+      const fr = K > 1 ? idx - a : 0;
+      const xa = xs[a], ya = ys[a], xb = xs[b], yb = ys[b];
+      const ca = cols4[a], cb = cols4[b];
+      // Morph between photos: each particle moves on a curved path, a little later than its
+      // neighbour (seeded), so the change ripples through the crowd instead of sliding in lockstep.
+      for (let i = 0; i < N; i++) {
+        const m = i * 4;
+        const seed = metaArr[m + 2];
+        const fi = K > 1 ? clamp01((fr - seed * 0.3) / 0.7) : 0;
+        const dxp = xb[i] - xa[i], dyp = yb[i] - ya[i];
+        const L = Math.hypot(dxp, dyp) + 1;
+        const bend = Math.sin(Math.PI * fi) * (seed - 0.5) * 2 * Math.min(110, L * 0.5);
+        hx[i] = xa[i] + dxp * fi - (dyp / L) * bend;
+        hy[i] = ya[i] + dyp * fi + (dxp / L) * bend;
+        colArr[m] = ca[m] + (cb[m] - ca[m]) * fi;
+        colArr[m + 1] = ca[m + 1] + (cb[m + 1] - ca[m + 1]) * fi;
+        colArr[m + 2] = ca[m + 2] + (cb[m + 2] - ca[m + 2]) * fi;
+        colArr[m + 3] = ca[m + 3] + (cb[m + 3] - ca[m + 3]) * fi;
+      }
 
       // tilt smoothing (idle sway when there is no gyro / mouse input)
       if (!tilt.gyro && !pointer.inside && !reduceMotion) {
@@ -554,15 +688,14 @@ export const GlyphPortrait: React.FC<Props> = ({ ready, onInteract }) => {
       const lensWant = pointer.down ? 1 : 0;
       pointer.lens += (lensWant - pointer.lens) * Math.min(1, (pointer.down ? 0.07 : 0.12) * f);
 
-      // live ripple rings
       for (let w = waves.length - 1; w >= 0; w--) if (t - waves[w].t > 1.4) waves.splice(w, 1);
 
       // decode shimmer sweep
       if (!reduceMotion && introDone) {
         waveClock -= dt;
         if (waveClock <= 0 && wave.t < 0) {
-          const a = Math.random() * Math.PI * 2;
-          wave = { dx: Math.cos(a), dy: Math.sin(a), pos: 0, from: 0, to: 0, t: 0 };
+          const ang = Math.random() * Math.PI * 2;
+          wave = { dx: Math.cos(ang), dy: Math.sin(ang), pos: 0, from: 0, to: 0, t: 0 };
           const proj = [0, W].flatMap((cx) => [0, H].map((cy) => cx * wave.dx + cy * wave.dy));
           wave.from = Math.min(...proj) - 40;
           wave.to = Math.max(...proj) + 40;
@@ -648,14 +781,16 @@ export const GlyphPortrait: React.FC<Props> = ({ ready, onInteract }) => {
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
       // the real photograph, revealed only inside the lens under the finger
-      if (photoTex && pointer.lens > 0.01) {
+      const lensK = Math.min(K - 1, Math.round(idx));
+      if (photoTexs[lensK] && pointer.lens > 0.01 && photoRects[lensK]) {
+        const rc = photoRects[lensK];
         gl.useProgram(lensProg);
         gl.bindVertexArray(lensVao);
         gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, photoTex);
+        gl.bindTexture(gl.TEXTURE_2D, photoTexs[lensK]);
         gl.uniform1i(lu.photo, 1);
         gl.uniform2f(lu.res, W, H);
-        gl.uniform4f(lu.rect, rect.x + tilt.x * 8, rect.y + tilt.y * 8, rect.w, rect.h);
+        gl.uniform4f(lu.rect, rc.x + (scrollDriven ? 0 : tilt.x * 8), rc.y + (scrollDriven ? 0 : tilt.y * 8), rc.w, rc.h);
         gl.uniform3f(lu.lens, pointer.x, pointer.y, lensR);
         gl.uniform1f(lu.amount, pointer.lens * (1 - scatter));
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -665,6 +800,8 @@ export const GlyphPortrait: React.FC<Props> = ({ ready, onInteract }) => {
       gl.bindVertexArray(vao);
       gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, dyn);
+      gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, colArr);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, atlasTex);
       gl.uniform1i(gu.atlas, 0);
@@ -679,27 +816,31 @@ export const GlyphPortrait: React.FC<Props> = ({ ready, onInteract }) => {
       gl.bindVertexArray(null);
     }
 
-    // ---------- boot: wait for fonts (atlas) and the photo
-    const img = new Image();
-    img.decoding = 'async';
-    img.src = PHOTO;
+    // Hero: arm the bloom-in once the page loader has cleared
+    const armTimer = scrollDriven ? 0 : window.setTimeout(() => { armed.v = true; }, LOADER_MS);
+
+    // ---------- boot: wait for the atlas font and every photo
+    atlasTex = makeTex(buildAtlas(), true);
     Promise.all([
-      img.decode().then(() => img),
+      ...list.map((src) => {
+        const img = new Image();
+        img.decoding = 'async';
+        img.src = src;
+        return img.decode().then(() => img);
+      }),
       (document as any).fonts?.load
         ? Promise.all([
-            document.fonts.load('800 48px "Bodoni Moda"'),
-            document.fonts.load('600 48px Inter'),
+            document.fonts.load('800 48px Inter'),
+            document.fonts.load('700 48px Inter'),
           ]).catch(() => null)
         : Promise.resolve(null),
     ])
-      .then(([im]) => {
+      .then((res) => {
         if (disposed) return;
-        photo = im;
-        atlasTex = makeTex(buildAtlas(), true);
-        photoTex = makeTex(im, false);
+        loaded = res.slice(0, K) as HTMLImageElement[];
+        loaded.forEach((img) => photoTexs.push(makeTex(img, false)));
         build();
         ro.observe(wrap);
-        window.addEventListener('scroll', readScroll, { passive: true });
         last = performance.now();
         raf = requestAnimationFrame(frame);
       })
@@ -714,10 +855,10 @@ export const GlyphPortrait: React.FC<Props> = ({ ready, onInteract }) => {
     return () => {
       disposed = true;
       cancelAnimationFrame(raf);
+      if (armTimer) window.clearTimeout(armTimer);
       io.disconnect();
       ro.disconnect();
       document.removeEventListener('visibilitychange', onVis);
-      window.removeEventListener('scroll', readScroll);
       window.removeEventListener('deviceorientation', onOrient);
       window.removeEventListener('pointerup', onUp);
       canvas.removeEventListener('pointerdown', onDown);
@@ -726,15 +867,19 @@ export const GlyphPortrait: React.FC<Props> = ({ ready, onInteract }) => {
       canvas.removeEventListener('pointerleave', onLeave);
       canvas.removeEventListener('webglcontextlost', onLost);
     };
-  }, []);
+  }, [imagesKey, scrollDriven, scrollRef]);
 
   return (
     <div ref={wrapRef} className="absolute inset-0">
       {fallback ? (
         <img
-          src={PHOTO}
+          src={images[0]}
           alt="Chaya Kotyan"
-          className="absolute bottom-0 left-1/2 -translate-x-1/2 h-full w-auto max-w-none object-contain"
+          className={
+            scrollDriven
+              ? 'absolute inset-0 w-full h-full object-contain'
+              : 'absolute bottom-0 left-1/2 -translate-x-1/2 h-full w-auto max-w-none object-contain'
+          }
         />
       ) : (
         <canvas
