@@ -440,7 +440,8 @@ export const GlyphPortrait: React.FC<GlyphPortraitProps> = ({ images = [HERO_PHO
           samples.push(px as unknown as Uint8ClampedArray);
           const list: number[] = [];
           for (let i = 0; i < cellCount; i++) if (px[i * 4 + 3] > 102) list.push(i);
-          subjects.push(Int32Array.from(list));
+          // A photo with no detectable subject falls back to its whole frame, so every particle still has a target.
+          subjects.push(Int32Array.from(list.length ? list : Array.from({ length: cellCount }, (_, n) => n)));
           maxSubject = Math.max(maxSubject, list.length);
         });
         N = Math.min(MAX_PARTICLES, maxSubject);
@@ -459,31 +460,29 @@ export const GlyphPortrait: React.FC<GlyphPortraitProps> = ({ images = [HERO_PHO
           starts[i * 2] = W / 2 + (rand() - 0.5) * W * 0.3;
           starts[i * 2 + 1] = H / 2 + (rand() - 0.5) * H * 0.3;
         }
+        // The same N particles for every photo. Particle i takes the target at the same relative
+        // position in each photo's subject list, so neighbours stay neighbours as the crowd reforms.
+        // If a photo has fewer subject cells than N, particles share cells with a small jitter.
         xs = []; ys = []; cols4 = [];
         loaded.forEach((img, k) => {
           const px = samples[k];
           const list = subjects[k];
+          const count = list.length;
           const tx = new Float32Array(N), ty = new Float32Array(N);
           const tc = new Float32Array(N * 4);
-          const count = Math.min(list.length, N);
-          const stride = list.length > N ? list.length / N : 1;
-          for (let i = 0; i < count; i++) {
-            const idx = list[Math.floor(i * stride)];
+          const jitterRand = rng(104729 * (k + 1) + N);
+          for (let i = 0; i < N; i++) {
+            const idx = list[Math.min(count - 1, Math.floor((i * count) / N))];
             const c = idx % cols;
             const row = (idx - c) / cols;
-            tx[i] = c * cell + cell / 2;
-            ty[i] = row * cell + cell / 2;
+            const spread = N > count ? (jitterRand() - 0.5) * cell * 0.8 : 0;
+            const spreadY = N > count ? (jitterRand() - 0.5) * cell * 0.8 : 0;
+            tx[i] = c * cell + cell / 2 + spread;
+            ty[i] = row * cell + cell / 2 + spreadY;
             const o = idx * 4;
             const [rr, gg, bb, L] = gradeRGB(px[o] / 255, px[o + 1] / 255, px[o + 2] / 255);
             tc[i * 4] = rr; tc[i * 4 + 1] = gg; tc[i * 4 + 2] = bb;
             tc[i * 4 + 3] = 0.95 * (0.85 + 0.15 * L);
-          }
-          const dustRand = rng(104729 * (k + 1) + N);
-          for (let i = count; i < N; i++) {
-            tx[i] = dustRand() * W;
-            ty[i] = dustRand() * H;
-            tc[i * 4] = 0.96; tc[i * 4 + 1] = 0.66; tc[i * 4 + 2] = 0.59;
-            tc[i * 4 + 3] = 0.08;
           }
           xs.push(tx); ys.push(ty); cols4.push(tc);
         });
@@ -658,14 +657,21 @@ export const GlyphPortrait: React.FC<GlyphPortraitProps> = ({ images = [HERO_PHO
       const fr = K > 1 ? idx - a : 0;
       const xa = xs[a], ya = ys[a], xb = xs[b], yb = ys[b];
       const ca = cols4[a], cb = cols4[b];
+      // Morph between photos: each particle moves on a curved path, a little later than its
+      // neighbour (seeded), so the change ripples through the crowd instead of sliding in lockstep.
       for (let i = 0; i < N; i++) {
-        hx[i] = xa[i] + (xb[i] - xa[i]) * fr;
-        hy[i] = ya[i] + (yb[i] - ya[i]) * fr;
         const m = i * 4;
-        colArr[m] = ca[m] + (cb[m] - ca[m]) * fr;
-        colArr[m + 1] = ca[m + 1] + (cb[m + 1] - ca[m + 1]) * fr;
-        colArr[m + 2] = ca[m + 2] + (cb[m + 2] - ca[m + 2]) * fr;
-        colArr[m + 3] = ca[m + 3] + (cb[m + 3] - ca[m + 3]) * fr;
+        const seed = metaArr[m + 2];
+        const fi = K > 1 ? clamp01((fr - seed * 0.3) / 0.7) : 0;
+        const dxp = xb[i] - xa[i], dyp = yb[i] - ya[i];
+        const L = Math.hypot(dxp, dyp) + 1;
+        const bend = Math.sin(Math.PI * fi) * (seed - 0.5) * 2 * Math.min(110, L * 0.5);
+        hx[i] = xa[i] + dxp * fi - (dyp / L) * bend;
+        hy[i] = ya[i] + dyp * fi + (dxp / L) * bend;
+        colArr[m] = ca[m] + (cb[m] - ca[m]) * fi;
+        colArr[m + 1] = ca[m + 1] + (cb[m + 1] - ca[m + 1]) * fi;
+        colArr[m + 2] = ca[m + 2] + (cb[m + 2] - ca[m + 2]) * fi;
+        colArr[m + 3] = ca[m + 3] + (cb[m + 3] - ca[m + 3]) * fi;
       }
 
       // tilt smoothing (idle sway when there is no gyro / mouse input)
