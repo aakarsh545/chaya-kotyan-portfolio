@@ -60,7 +60,7 @@ export function App() {
       {/* MAIN EDITORIAL MAGAZINE SECTIONS */}
       <main className="relative z-20 w-full">
         {/* SECTION 2: COVER (Midnight Indigo background) */}
-        <Cover ready={!loading} />
+        <Cover />
 
         {/* SECTION 3: PORTRAITS (Alternating Cream background) */}
         <Portraits />

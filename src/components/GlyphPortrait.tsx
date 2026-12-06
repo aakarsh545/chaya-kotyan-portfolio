@@ -27,10 +27,11 @@ const ATLAS_ROWS = 4;
 const ATLAS_CELL = 64;
 const FACE = { x: 0.5, y: 0.3 }; // face centre inside the photo (0..1)
 
+// The page loader covers the first ~3.2s (see Loader.tsx), so the bloom-in starts after it.
+const LOADER_MS = 3200;
+
 interface Props {
-  /** Starts the bloom-in once the page loader has cleared. */
-  ready: boolean;
-  /** Fires once on the first touch so the hint can fade away. */
+  /** Fires once on the first touch. */
   onInteract?: () => void;
 }
 
@@ -191,15 +192,21 @@ const smooth = (a: number, b: number, x: number) => {
 };
 
 // ---------------------------------------------------------------- component
-export const GlyphPortrait: React.FC<Props> = ({ ready, onInteract }) => {
+export const GlyphPortrait: React.FC<Props> = ({ onInteract }) => {
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const readyRef = useRef(ready);
+  const [armed, setArmed] = useState(false);
+  const readyRef = useRef(false);
   const interactRef = useRef(onInteract);
   const [fallback, setFallback] = useState(false);
 
-  readyRef.current = ready;
+  readyRef.current = armed;
   interactRef.current = onInteract;
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setArmed(true), LOADER_MS);
+    return () => window.clearTimeout(t);
+  }, []);
 
   useEffect(() => {
     const wrap = wrapRef.current!;
