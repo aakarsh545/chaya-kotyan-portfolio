@@ -359,7 +359,7 @@ export const GlyphPortrait: React.FC<GlyphPortraitProps> = ({ images = [HERO_PHO
       canvas.height = Math.round(H * dpr);
 
       const hero = !scrollDriven;
-      cell = hero ? Math.min(7, Math.max(4.2, W / 82)) : Math.min(7, Math.max(5, W / 66));
+      cell = hero ? Math.min(7, Math.max(3.8, W / 98)) : Math.min(7, Math.max(5, W / 66));
       const cols = Math.ceil(W / cell);
       const rows = Math.ceil(H / cell);
       const cellCount = cols * rows;
